@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from time import perf_counter
 
 import chess
@@ -17,6 +18,7 @@ INFINITY = MATE + 1
 MAX_PLY = 128
 MATE_THRESHOLD = MATE - MAX_PLY - 1
 MAX_DEPTH = 48
+GAME_PLY_LIMIT = 200
 EXACT, LOWER, UPPER = range(3)
 TABLE_SIZE = 8_192
 MAX_CACHED_HISTORY = 16
@@ -43,21 +45,74 @@ def _square_bonuses(square: chess.Square) -> tuple[tuple[int, int], ...]:
 SQUARE_BONUSES = tuple(_square_bonuses(square) for square in chess.SQUARES)
 
 
+ADJACENT_FILES = tuple(
+    sum(chess.BB_FILES[j] for j in (i - 1, i + 1) if 0 <= j < 8)
+    for i in range(8)
+)
+
+
+@lru_cache(maxsize=8192)
+def _piece_score(piece: int, squares: int, mirror: int) -> tuple[int, int]:
+    count = squares.bit_count()
+    middle = end = count * PIECE_VALUES[piece]
+    for square in chess.scan_forward(squares):
+        mg, eg = SQUARE_BONUSES[square ^ mirror][piece]
+        middle += mg
+        end += eg
+    if piece == chess.BISHOP and squares & chess.BB_LIGHT_SQUARES and squares & chess.BB_DARK_SQUARES:
+        middle += 26
+        end += 35
+    return middle, end
+
+
+@lru_cache(maxsize=4096)
+def _pawn_structure(pawns: int, enemies: int, white: bool) -> tuple[int, int]:
+    middle = end = 0
+    for file, file_mask in enumerate(chess.BB_FILES):
+        column = pawns & file_mask
+        if not column:
+            continue
+        count = column.bit_count()
+        penalty = 13 * (count - 1) + (10 * count if not pawns & ADJACENT_FILES[file] else 0)
+        middle -= penalty
+        end -= penalty
+        # Only the leading pawn on a file can collect the passer bonus.
+        front = chess.msb(column) if white else chess.lsb(column)
+        rank = chess.square_rank(front)
+        ahead = (chess.BB_ALL << (8 * (rank + 1))) if white else ((1 << (8 * rank)) - 1)
+        if not enemies & ahead & (file_mask | ADJACENT_FILES[file]):
+            advance = rank if white else 7 - rank
+            middle += 2 * advance * advance
+            end += 4 * advance * advance
+    return middle, end
+
+
 def _evaluate(board: chess.Board) -> int:
-    middle = end = phase = 0
-    masks = (board.pawns, board.knights, board.bishops, board.rooks, board.queens, board.kings)
+    score = _placement_score(
+        board.pawns, board.knights, board.bishops, board.rooks, board.queens, board.kings,
+        board.occupied_co[chess.WHITE], board.occupied_co[chess.BLACK],
+    )
+    return (score if board.turn else -score) // FULL_PHASE
+
+
+@lru_cache(maxsize=4096)
+def _placement_score(pawns: int, knights: int, bishops: int, rooks: int, queens: int,
+                     kings: int, white: int, black: int) -> int:
+    """Static score only. Legality and draw history are handled by the search."""
+    wp, bp = pawns & white, pawns & black
+    wm, we = _pawn_structure(wp, bp, True)
+    bm, be = _pawn_structure(bp, wp, False)
+    middle, end = wm - bm, we - be
+    phase = 0
+    masks = (pawns, knights, bishops, rooks, queens, kings)
     for piece, mask in enumerate(masks, start=1):
         phase += mask.bit_count() * PHASE_WEIGHTS[piece]
-        material = PIECE_VALUES[piece]
-        for colour in (chess.BLACK, chess.WHITE):
-            sign = 1 if colour == board.turn else -1
-            mirror = 56 if colour == chess.BLACK else 0
-            for square in chess.scan_forward(mask & board.occupied_co[colour]):
-                mg, eg = SQUARE_BONUSES[square ^ mirror][piece]
-                middle += sign * (material + mg)
-                end += sign * (material + eg)
+        wm, we = _piece_score(piece, mask & white, 0)
+        bm, be = _piece_score(piece, mask & black, 56)
+        middle += wm - bm
+        end += we - be
     phase = min(phase, FULL_PHASE)
-    return (middle * phase + end * (FULL_PHASE - phase)) // FULL_PHASE
+    return middle * phase + end * (FULL_PHASE - phase)
 
 
 class _SearchStopped(Exception):
@@ -79,6 +134,7 @@ class _CacheEntry:
     depth: int
     bound: int
     halfmoves: int
+    game_ply: int
     history: _History | None
     generation: int
 
@@ -104,7 +160,11 @@ def _mate_offset(score: int, offset: int) -> int:
 
 def _ordered(
     board: chess.Board, moves: list[chess.Move], preferred: chess.Move | None = None,
+    killer: chess.Move | None = None,
 ) -> list[chess.Move]:
+    if len(moves) < 2:
+        return moves
+
     def priority(move: chess.Move) -> int:
         if move == preferred:
             return MATE
@@ -113,7 +173,18 @@ def _ordered(
             victim = board.piece_type_at(move.to_square) or chess.PAWN
             attacker = board.piece_type_at(move.from_square) or 0
             score += 1_000 + 10 * PIECE_VALUES[victim] - PIECE_VALUES[attacker]
-        return score
+        if score:
+            return score
+        if move == killer:
+            return 800
+        if board.is_castling(move):
+            return 70
+        piece = board.piece_type_at(move.from_square)
+        if piece is None:  # A drop under variant rules.
+            return 0
+        mirror = 0 if board.turn else 56
+        return (SQUARE_BONUSES[move.to_square ^ mirror][piece][0]
+                - SQUARE_BONUSES[move.from_square ^ mirror][piece][0])
 
     return sorted(moves, key=priority, reverse=True)
 
@@ -149,7 +220,8 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
             if abs(score) >= MATE_THRESHOLD:
                 break
     except _SearchStopped:
-        pass
+        if search.root_best is not None:
+            best = search.root_best
     return best
 
 
@@ -161,6 +233,8 @@ class _Search:
         # An unknown variant may have extra state affecting game outcomes.
         self.standard = type(board) is chess.Board
         self.repetitions: Counter[tuple] = Counter()
+        self.killers: list[chess.Move | None] = [None] * MAX_PLY
+        self.root_best: chess.Move | None = None
 
     def _check_time(self) -> None:
         if perf_counter() >= self.deadline:
@@ -190,9 +264,13 @@ class _Search:
         if history is None:
             board.push(move)
             return None
-        previous = None if board.is_irreversible(move) else history
+        rights = board.castling_rights
         board.push(move)
         key = _position_key(board)
+        # Captures, pawn advances, lost castling rights and expired legal
+        # en passant all prevent a return to the parent position.
+        previous = history if (board.halfmove_clock and board.castling_rights == rights
+                               and history.key[-1] is None) else None
         self.repetitions[key] += 1
         return _History(key, previous, 1 if previous is None else previous.length + 1)
 
@@ -212,14 +290,15 @@ class _Search:
             if outcome.winner is None:
                 return 0
             return MATE - ply if outcome.winner == board.turn else -MATE + ply
-        if board.is_fifty_moves() or board.is_repetition(3):
+        if board.ply() >= GAME_PLY_LIMIT or board.is_fifty_moves() or board.is_repetition(3):
             return 0
         return None
 
     def _standard_draw(self, history: _History) -> bool:
         board = self.board
         return (
-            board.is_insufficient_material()
+            board.ply() >= GAME_PLY_LIMIT
+            or board.is_insufficient_material()
             or board.is_fifty_moves()
             or (self.repetitions[history.key] >= 3 and board.is_repetition(3))
         )
@@ -229,6 +308,7 @@ class _Search:
         history: _History | None,
     ) -> tuple[chess.Move, int]:
         best_move, alpha = preferred, -INFINITY
+        self.root_best = preferred
         for move in _ordered(self.board, moves, preferred):
             child = self._push(move, history)
             try:
@@ -237,6 +317,9 @@ class _Search:
                 self._pop(child)
             if score > alpha:
                 best_move, alpha = move, score
+                self.root_best = move
+                if score == MATE - 1:
+                    break
         return best_move, alpha
 
     def _negamax(
@@ -262,6 +345,7 @@ class _Search:
                 entry = stored
                 if (
                     entry.depth >= depth and entry.halfmoves == board.halfmove_clock
+                    and entry.game_ply == board.ply()
                     and entry.history == history
                 ):
                     score = _mate_offset(entry.score, -ply)
@@ -277,7 +361,7 @@ class _Search:
             return -MATE + ply if board.is_check() else 0
         start_alpha = alpha
         best_score, best_move = -INFINITY, moves[0]
-        for move in _ordered(board, moves, entry.move if entry else None):
+        for move in _ordered(board, moves, entry.move if entry else None, self.killers[ply]):
             child = self._push(move, history)
             try:
                 score = -self._negamax(depth - 1, -beta, -alpha, ply + 1, child)
@@ -287,6 +371,8 @@ class _Search:
                 best_score, best_move = score, move
             alpha = max(alpha, score)
             if alpha >= beta:
+                if not move.promotion and not board.is_capture(move):
+                    self.killers[ply] = move
                 break
 
         if history is not None:
@@ -306,7 +392,7 @@ class _Search:
         cached_history = history if history.length <= MAX_CACHED_HISTORY else None
         _CACHE[slot] = _CacheEntry(
             history.key, move, _mate_offset(score, ply), depth, bound,
-            self.board.halfmove_clock, cached_history, self.generation,
+            self.board.halfmove_clock, self.board.ply(), cached_history, self.generation,
         )
 
     def _quiescence(
@@ -321,15 +407,18 @@ class _Search:
             return _evaluate(board) if outcome is None else outcome
 
         in_check = board.is_check()
-        if not board.legal_moves:
-            return -MATE + ply if in_check else 0
+        if in_check:
+            moves = list(board.legal_moves)
+            if not moves:
+                return -MATE + ply
+        elif not board.legal_moves:
+            return 0
         if self._standard_draw(history):
             return 0
         if ply >= MAX_PLY:
             raise _SearchStopped
 
         if in_check:
-            moves = list(board.legal_moves)
             best_score = -INFINITY
         else:
             best_score = _evaluate(board)
