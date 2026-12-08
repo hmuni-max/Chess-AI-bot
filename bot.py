@@ -66,8 +66,8 @@ def _piece_score(piece: int, squares: int, mirror: int) -> tuple[int, int]:
 
 
 @lru_cache(maxsize=4096)
-def _pawn_structure(pawns: int, enemies: int, white: bool) -> tuple[int, int]:
-    middle = end = 0
+def _pawn_structure(pawns: int, enemies: int, white: bool) -> tuple[int, int, int]:
+    middle = end = passers = 0
     for file, file_mask in enumerate(chess.BB_FILES):
         column = pawns & file_mask
         if not column:
@@ -81,10 +81,12 @@ def _pawn_structure(pawns: int, enemies: int, white: bool) -> tuple[int, int]:
         rank = chess.square_rank(front)
         ahead = (chess.BB_ALL << (8 * (rank + 1))) if white else ((1 << (8 * rank)) - 1)
         if not enemies & ahead & (file_mask | ADJACENT_FILES[file]):
+            if 2 <= rank <= 5 or (white and rank == 6) or (not white and rank == 1):
+                passers |= chess.BB_SQUARES[front]
             advance = rank if white else 7 - rank
             middle += 2 * advance * advance
             end += 4 * advance * advance
-    return middle, end
+    return middle, end, passers
 
 
 def _evaluate(board: chess.Board) -> int:
@@ -96,13 +98,34 @@ def _evaluate(board: chess.Board) -> int:
 
 
 @lru_cache(maxsize=4096)
+def _king_cover(king: int, friendly_pawns: int, white: bool) -> int:
+    """Shelter matters on the edge as well as the centre in Chess960."""
+    if not king:
+        return 0
+    square = chess.msb(king)
+    adjacent = chess.BB_KING_ATTACKS[square]
+    forward = chess.shift_up if white else chess.shift_down
+    first = forward(chess.BB_SQUARES[square])
+    shield = first | chess.shift_left(first) | chess.shift_right(first)
+    return (14 * (shield & friendly_pawns).bit_count()
+            + 5 * (forward(shield) & friendly_pawns).bit_count()
+            + 3 * (adjacent & friendly_pawns).bit_count())
+
+
+@lru_cache(maxsize=4096)
 def _placement_score(pawns: int, knights: int, bishops: int, rooks: int, queens: int,
                      kings: int, white: int, black: int) -> int:
     """Static score only. Legality and draw history are handled by the search."""
     wp, bp = pawns & white, pawns & black
-    wm, we = _pawn_structure(wp, bp, True)
-    bm, be = _pawn_structure(bp, wp, False)
+    wm, we, white_passers = _pawn_structure(wp, bp, True)
+    bm, be, black_passers = _pawn_structure(bp, wp, False)
     middle, end = wm - bm, we - be
+    # Weight shelter by the opponent's ability to exploit an exposed king.
+    for side, enemy, pawns_of_side, colour in ((white, black, wp, True), (black, white, bp, False)):
+        heavy = (2 if queens & enemy else 0) + (rooks & enemy).bit_count()
+        if heavy:
+            shelter = _king_cover(kings & side, pawns_of_side, colour)
+            middle += (1 if colour else -1) * (min(heavy, 3) * shelter // 3)
     phase = 0
     masks = (pawns, knights, bishops, rooks, queens, kings)
     for piece, mask in enumerate(masks, start=1):
@@ -111,6 +134,16 @@ def _placement_score(pawns: int, knights: int, bishops: int, rooks: int, queens:
         bm, be = _piece_score(piece, mask & black, 56)
         middle += wm - bm
         end += we - be
+    # In sparse endings, judge who can occupy the square in front of a passer.
+    if phase <= 10 and (white_passers or black_passers) and kings & white and kings & black:
+        wk, bk = chess.msb(kings & white), chess.msb(kings & black)
+        for passed, step, sign in ((white_passers, 8, 1), (black_passers, -8, -1)):
+            for square in chess.scan_forward(passed):
+                target = square + step
+                advantage = chess.square_distance(bk, target) - chess.square_distance(wk, target)
+                end += 7 * advantage
+                if (white | black) & chess.BB_SQUARES[target]:
+                    end -= sign * 18
     phase = min(phase, FULL_PHASE)
     return middle * phase + end * (FULL_PHASE - phase)
 
@@ -158,14 +191,25 @@ def _mate_offset(score: int, offset: int) -> int:
     return score
 
 
+# Signed estimates of whether searching a quiet move will cause a beta cutoff.
+# The referee starts a fresh process for each game, so both colours start neutral.
+_CUTOFF_ESTIMATES = ([0.0] * 4096, [0.0] * 4096)
+
+
+def _observe_quiet(estimates: list[float], move: chess.Move, cutoff: bool) -> None:
+    index = move.from_square * 64 + move.to_square
+    target = 64.0 if cutoff else -64.0
+    estimates[index] += (target - estimates[index]) / 8.0
+
+
 def _ordered(
     board: chess.Board, moves: list[chess.Move], preferred: chess.Move | None = None,
-    killer: chess.Move | None = None,
+    killer: chess.Move | None = None, estimates: list[float] | None = None,
 ) -> list[chess.Move]:
     if len(moves) < 2:
         return moves
 
-    def priority(move: chess.Move) -> int:
+    def priority(move: chess.Move) -> float:
         if move == preferred:
             return MATE
         score = 10_000 + PIECE_VALUES[move.promotion] if move.promotion else 0
@@ -183,7 +227,8 @@ def _ordered(
         if piece is None:  # A drop under variant rules.
             return 0
         mirror = 0 if board.turn else 56
-        return (SQUARE_BONUSES[move.to_square ^ mirror][piece][0]
+        learned = estimates[move.from_square * 64 + move.to_square] if estimates is not None else 0
+        return (learned + SQUARE_BONUSES[move.to_square ^ mirror][piece][0]
                 - SQUARE_BONUSES[move.from_square ^ mirror][piece][0])
 
     return sorted(moves, key=priority, reverse=True)
@@ -198,7 +243,7 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
         raise ValueError("The referee requested a move in a position with no legal moves.")
 
     # Reserve time for board reconstruction and IPC in the arena worker.
-    deadline = started + max(0.0, time_limit) * 0.78
+    deadline = started + max(0.0, time_limit) * 0.65
     if perf_counter() >= deadline:
         return fallback
     moves = [fallback, *legal_moves]
@@ -215,8 +260,14 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
             cached = _CACHE[hash(history.key) & (TABLE_SIZE - 1)]
             if cached is not None and cached.key == history.key and cached.move in moves:
                 best = cached.move
+        stable_depths = 0
         for depth in range(1, MAX_DEPTH + 1):
+            previous = best
             best, score = search.root(moves, depth, best, history)
+            stable_depths = stable_depths + 1 if best == previous else 0
+            if (depth >= 3 and stable_depths >= 2
+                    and perf_counter() - started >= 0.48 * time_limit):
+                break
             if abs(score) >= MATE_THRESHOLD:
                 break
     except _SearchStopped:
@@ -235,6 +286,7 @@ class _Search:
         self.repetitions: Counter[tuple] = Counter()
         self.killers: list[chess.Move | None] = [None] * MAX_PLY
         self.root_best: chess.Move | None = None
+        self.perpetuals: dict[chess.Move, bool] = {}
 
     def _check_time(self) -> None:
         if perf_counter() >= self.deadline:
@@ -303,6 +355,47 @@ class _Search:
             or (self.repetitions[history.key] >= 3 and board.is_repetition(3))
         )
 
+    def _forced_check_cycle(self, seen: set, budget: list[int]) -> bool:
+        """Prove a repeatable series of heavy-piece checks with forced replies."""
+        self._check_time()
+        board = self.board
+        key = _position_key(board)
+        if key in seen:
+            return True
+        if budget[0] <= 0 or len(seen) >= 5:
+            return False
+        budget[0] -= 1
+        king = board.king(not board.turn)
+        if king is None:
+            return False
+        occupied = board.occupied
+        straight = (chess.BB_RANK_ATTACKS[king][chess.BB_RANK_MASKS[king] & occupied]
+                    | chess.BB_FILE_ATTACKS[king][chess.BB_FILE_MASKS[king] & occupied])
+        diagonal = chess.BB_DIAG_ATTACKS[king][chess.BB_DIAG_MASKS[king] & occupied]
+        seen.add(key)
+        try:
+            for pieces, targets in ((board.queens, straight | diagonal), (board.rooks, straight)):
+                for check in board.generate_legal_moves(pieces & board.occupied_co[board.turn], targets):
+                    board.push(check)
+                    try:
+                        if not board.is_check():
+                            continue
+                        replies = iter(board.legal_moves)
+                        only = next(replies, None)
+                        if only is None or next(replies, None) is not None:
+                            continue
+                        board.push(only)
+                        try:
+                            if self._forced_check_cycle(seen, budget):
+                                return True
+                        finally:
+                            board.pop()
+                    finally:
+                        board.pop()
+        finally:
+            seen.remove(key)
+        return False
+
     def root(
         self, moves: list[chess.Move], depth: int, preferred: chess.Move,
         history: _History | None,
@@ -312,7 +405,20 @@ class _Search:
         for move in _ordered(self.board, moves, preferred):
             child = self._push(move, history)
             try:
-                score = -self._negamax(depth - 1, -INFINITY, -alpha, 1, child)
+                # A twofold return discounts only a favourable finite score.
+                # Search with a full window for these rare moves so the discount
+                # is never applied to a bound as though it were an exact score.
+                repeated = child is not None and self.repetitions[child.key] >= 2
+                limit = INFINITY if repeated else -alpha
+                score = -self._negamax(depth - 1, -INFINITY, limit, 1, child)
+                if (child is not None and depth >= 2 and alpha < score < MATE_THRESHOLD
+                        and score > 80 and self.board.queens & self.board.occupied_co[self.board.turn]):
+                    if move not in self.perpetuals:
+                        self.perpetuals[move] = self._forced_check_cycle(set(), [8])
+                    if self.perpetuals[move]:
+                        score = 0
+                if repeated and 0 < score < MATE_THRESHOLD:
+                    score -= min(100, score // 2)
             finally:
                 self._pop(child)
             if score > alpha:
@@ -322,11 +428,22 @@ class _Search:
                     break
         return best_move, alpha
 
+    def _search_order(self, entry, ply):
+        board = self.board
+        first = entry.move if entry is not None else None
+        if first is not None and board.is_legal(first):
+            yield first
+        moves = list(board.legal_moves)
+        if first is not None and first in moves:
+            moves.remove(first)
+        estimates = _CUTOFF_ESTIMATES[board.turn] if self.standard else None
+        yield from _ordered(board, moves, killer=self.killers[ply], estimates=estimates)
+
     def _negamax(
         self, depth: int, alpha: int, beta: int, ply: int, history: _History | None,
     ) -> int:
         if depth <= 0:
-            return self._quiescence(alpha, beta, ply, history)
+            return self._quiescence(alpha, beta, ply)
         self._check_time()
         board = self.board
 
@@ -356,12 +473,9 @@ class _Search:
                     ):
                         return score
 
-        moves = list(board.legal_moves)
-        if not moves:
-            return -MATE + ply if board.is_check() else 0
         start_alpha = alpha
-        best_score, best_move = -INFINITY, moves[0]
-        for move in _ordered(board, moves, entry.move if entry else None, self.killers[ply]):
+        best_score, best_move = -INFINITY, None
+        for move in self._search_order(entry, ply):
             child = self._push(move, history)
             try:
                 score = -self._negamax(depth - 1, -beta, -alpha, ply + 1, child)
@@ -370,11 +484,17 @@ class _Search:
             if score > best_score:
                 best_score, best_move = score, move
             alpha = max(alpha, score)
-            if alpha >= beta:
-                if not move.promotion and not board.is_capture(move):
+            cutoff = alpha >= beta
+            if (self.standard or cutoff) and not move.promotion and not board.is_capture(move):
+                if self.standard and not board.is_castling(move):
+                    _observe_quiet(_CUTOFF_ESTIMATES[board.turn], move, cutoff)
+                if cutoff:
                     self.killers[ply] = move
+            if cutoff:
                 break
 
+        if best_move is None:
+            return -MATE + ply if board.is_check() else 0
         if history is not None:
             self._store(slot, depth, best_score, best_move, start_alpha, beta, ply, history)
         return best_score
@@ -396,11 +516,11 @@ class _Search:
         )
 
     def _quiescence(
-        self, alpha: int, beta: int, ply: int, history: _History | None,
+        self, alpha: int, beta: int, ply: int,
     ) -> int:
         self._check_time()
         board = self.board
-        if history is None:
+        if not self.standard:
             # A set of forcing moves is rule-dependent. Use variant outcomes
             # and a static leaf score until the actual finals rules are known.
             outcome = self._variant_score(ply)
@@ -413,7 +533,11 @@ class _Search:
                 return -MATE + ply
         elif not board.legal_moves:
             return 0
-        if self._standard_draw(history):
+        # Tactical leaves never cache search scores. The board already holds the
+        # full history; after a capture or pawn move repetition is impossible.
+        if (board.ply() >= GAME_PLY_LIMIT or board.is_insufficient_material()
+                or board.is_fifty_moves()
+                or (board.halfmove_clock >= 8 and board.is_repetition(3))):
             return 0
         if ply >= MAX_PLY:
             raise _SearchStopped
@@ -435,11 +559,11 @@ class _Search:
                 )
 
         for move in _ordered(board, moves):
-            child = self._push(move, history)
+            board.push(move)
             try:
-                score = -self._quiescence(-beta, -alpha, ply + 1, child)
+                score = -self._quiescence(-beta, -alpha, ply + 1)
             finally:
-                self._pop(child)
+                board.pop()
             best_score = max(best_score, score)
             alpha = max(alpha, score)
             if alpha >= beta:
