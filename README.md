@@ -2,9 +2,11 @@
 
 A single-file Python 3.11 bot for the ChessBot League 2026 Chess960 competition. The league calls `get_move(board, time_limit)` with a python-chess board and a time budget in seconds. The bot uses the `chess` module from the starter kit.
 
-## How the bot plays
+## Strategies from the first build
 
-The bot searches progressively deeper with negamax and alpha-beta pruning. It orders captures and previously successful moves early and uses a transposition table to reuse earlier search results. Quiescence search looks through captures, promotions, and replies to checks before scoring a position. The evaluation uses material, piece placement, bishop pairs, and pawn structure. The bot reserves 22% of each move budget for timing overhead and has a legal fallback ready.
+V3 still uses **iterative deepening** to run negamax with alpha-beta pruning at increasing depths. It tries previously preferred moves, captures, and promotions early, and uses a **transposition table** to reuse earlier search results. **Quiescence search** follows captures, promotions, and replies to checks at the end of a search line so the bot can account for immediate tactics.
+
+The first build also scored material and piece placement by blending middlegame and endgame values. Later builds added bishop-pair and pawn-structure scoring and **killer-move ordering**, which prioritizes quiet moves that previously let the search prune a branch at the same distance from the current position. V3 keeps a legal fallback ready and reserves 22% of each move budget for timing overhead.
 
 ## Changes since v1
 
