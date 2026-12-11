@@ -1,43 +1,37 @@
-# ChessBot League bot v3
+# Chess960 ChessBot League engine
 
-A single-file Python 3.11 bot for the ChessBot League 2026 Chess960 competition. The league calls `get_move(board, time_limit)` with a python-chess board and a time budget in seconds. The bot uses the `chess` module from the starter kit.
+A single-file Python 3.11 engine built for ChessBot League 2026. The referee calls [`get_move(board, time_limit)`](bot.py) with a `python-chess` board and a time budget in seconds. The engine searches legal moves from the supplied position and returns a `chess.Move`. Stockfish is used only as a local test opponent. The bot runs independently using the standard library and `python-chess`, with no pretrained model or opening book.
 
-## Strategies from the first build
+## Choose a build
 
-V3 still uses **iterative deepening** to run negamax with alpha-beta pruning at increasing depths. It tries previously preferred moves, captures, and promotions early, and uses a **transposition table** to reuse earlier search results. **Quiescence search** follows captures, promotions, and replies to checks at the end of a search line so the bot can account for immediate tactics.
+| Build | Qualifier search budget | Characteristics |
+|---|---:|---|
+| [v6 on main](bot.py) | 215 ms | Narrow-window search and an extension when an immediate check has a single legal reply |
+| [Clock-reserve build](https://github.com/hmuni-max/Chess-AI-bot/tree/referee-clock) | 145 ms, with mate screening through 160 ms | More referee headroom and a final check for an opponent mate in one |
 
-The first build also scored material and piece placement by blending middlegame and endgame values. Later builds added bishop-pair and pawn-structure scoring and **killer-move ordering**, which prioritizes quiet moves that previously let the search prune a branch at the same distance from the current position. V3 keeps a legal fallback ready and reserves 22% of each move budget for timing overhead.
+Both builds use iterative-deepening negamax with alpha–beta pruning, a transposition table, move ordering, and quiescence search to resolve captures, promotions and replies to checks. The static evaluation blends middlegame and endgame values for material, piece placement and pawn structure. Legal moves and variant outcomes come from the supplied board.
 
-## Changes since v1
+## Benchmarks
 
-- **Selective check extension.** When the opponent’s immediate reply gives check and there is only one legal evasion, the bot searches that line two half-moves deeper.
-- **Principal variation search.** The bot searches the first candidate move with a full scoring window. It tests later moves with a narrow window and re-searches a move if it could improve on the current best.
+Each build played 24 local games against Stockfish 15.1 configured at `UCI_Elo=1350`, at 250 ms per move. Both builds played both colours from the same 12 Chess960 starts. The rating estimates use Stockfish's configured rating as a benchmark reference.
+
+| Build | Wins / draws / losses | Points | Estimated benchmark Elo | Moves over 250 ms |
+|---|---:|---:|---:|---:|
+| v6 on main | 13 / 2 / 9 | 14 / 24 | ~1,410 | 2 |
+| Clock-reserve build | 12 / 2 / 10 | 13 / 24 | ~1,380 | 0 |
+
+The one-point gap is small for this sample. Ratings depend on the clock, hardware and opponent configuration. The clock-reserve build also completed 2,989 moves without an overrun in a separate 50-game test against its replay-defence predecessor. Its worst referee time in that match was 166.6 ms. See the [clock-reserve README](https://github.com/hmuni-max/Chess-AI-bot/tree/referee-clock#timing-and-move-quality) for the timings and the match score.
 
 ## Run locally
 
-Copy the v3 source into the official starter kit as `my_bot/bot.py` and copy this README into the same folder. Run the following from the starter kit folder with your Python environment active.
+Use Python 3.11 and install the official starter kit dependencies. From the starter kit directory, point the validator at this repository or a folder containing `bot.py` and `README.md`.
 
 ```bash
-python play_local.py --me my_bot --vs level2 --games 10 --time 0.25
-python validate.py my_bot
-python validate.py --round 2 my_bot
+python validate.py ../Chess-AI-bot
+python validate.py --round 2 ../Chess-AI-bot
+python make_submission.py ../Chess-AI-bot
 ```
 
-To compare versions, pass the path to the other bot with `--vs`. Use an even game count so both bots play both colours from each start, and save the seed and PGN for repeat tests.
-
-## Local benchmarks
-
-These are local matches against v2, played from fresh Chess960 starts with both colours.
-
-| Time per move | Games | v3 results | v3–v2 score |
-|---|---:|---|---:|
-| 0.25 s | 16 | 8 wins, 3 draws, 5 losses | 9.5–6.5 |
-| 0.50 s | 8 | 2 wins, 3 draws, 3 losses | 3.5–4.5 |
-
-V3 passed the official validator at both time limits and avoided the forced mate in the Game 7 replay. V3 led at the qualifier clock. The shorter Round 2 sample slightly favoured v2.
-
-## Build the submission
-
-Run `python make_submission.py` from the starter kit folder. It builds and validates `submission.zip` with `bot.py` and `README.md`. The league expects the Python file to be named `bot.py` inside the ZIP.
+The packaging command creates and validates `submission.zip`. For strength comparisons, use the same starts and time limits for both versions, play both colours, and save the PGNs and per-move referee timings.
 
 [Official starter kit and competition rules](https://github.com/amritas191106/chessbot-league-starter-kit/tree/ec76d42f8cdc83a046f46d238c18ba48bd2c739e)
