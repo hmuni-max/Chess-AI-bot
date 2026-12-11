@@ -95,6 +95,27 @@ def _evaluate(board: chess.Board) -> int:
     return (score if board.turn else -score) // FULL_PHASE
 
 
+def _evaluate_queen_endgame(board: chess.Board) -> int:
+    score = _evaluate(board)
+    if not board.queens:
+        return score
+    stronger = bool(board.queens & board.occupied_co[chess.WHITE])
+    strong_king = board.king(stronger)
+    weak_king = board.king(not stronger)
+    file, rank = chess.square_file(weak_king), chess.square_rank(weak_king)
+    edge_distance = min(file, 7 - file, rank, 7 - rank)
+    king_distance = chess.square_distance(strong_king, weak_king)
+
+    # Reward the queen for confining the defending king and the attacking
+    # king for getting close enough to protect the queen.
+    queen = chess.msb(board.queens)
+    queen_file, queen_rank = chess.square_file(queen), chess.square_rank(queen)
+    width = queen_file if file < queen_file else (7 - queen_file if file > queen_file else 8)
+    height = queen_rank if rank < queen_rank else (7 - queen_rank if rank > queen_rank else 8)
+    pressure = 22 * (3 - edge_distance) + 26 * (7 - king_distance) + (64 - width * height)
+    return score + (pressure if board.turn == stronger else -pressure)
+
+
 @lru_cache(maxsize=4096)
 def _king_cover(king: int, friendly_pawns: int, white: bool) -> int:
     """Shelter matters on the edge as well as the centre in Chess960."""
@@ -163,6 +184,7 @@ class _CacheEntry:
 
 # The referee starts a new process for each game. Each slot holds one entry.
 _CACHE: list[_CacheEntry | None] = [None] * TABLE_SIZE
+_QUEEN_CACHE: list[_CacheEntry | None] = [None] * TABLE_SIZE
 _generation = 0
 
 
@@ -234,7 +256,7 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     try:
         history = search.load_history()
         if history is not None:
-            cached = _CACHE[hash(history.key) & (TABLE_SIZE - 1)]
+            cached = search.cache[hash(history.key) & (TABLE_SIZE - 1)]
             if cached is not None and cached.key == history.key and cached.move in moves:
                 best = cached.move
         for depth in range(1, MAX_DEPTH + 1):
@@ -254,6 +276,14 @@ class _Search:
         self.generation = generation
         # An unknown variant may have extra state affecting game outcomes.
         self.standard = type(board) is chess.Board
+        self.cache = _CACHE
+        self.evaluate = _evaluate
+        if (self.standard and board.kings.bit_count() == 2 and board.occupied.bit_count() == 3
+                and board.queens & board.occupied_co[board.turn]):
+            self.evaluate = _evaluate_queen_endgame
+            # Positions previously scored under the regular evaluation cannot
+            # supply bounds for this search even when their board state matches.
+            self.cache = _QUEEN_CACHE
         self.repetitions: Counter[tuple] = Counter()
         self.killers: list[chess.Move | None] = [None] * MAX_PLY
         self.root_best: chess.Move | None = None
@@ -376,7 +406,7 @@ class _Search:
             if self._standard_draw(history):
                 return -MATE + ply if board.is_checkmate() else 0
             slot = hash(history.key) & (TABLE_SIZE - 1)
-            stored = _CACHE[slot]
+            stored = self.cache[slot]
             if stored is not None and stored.key == history.key:
                 entry = stored
                 if (
@@ -427,14 +457,14 @@ class _Search:
         self, slot: int, depth: int, score: int, move: chess.Move,
         alpha: int, beta: int, ply: int, history: _History,
     ) -> None:
-        current = _CACHE[slot]
+        current = self.cache[slot]
         if current is not None and current.generation == self.generation and current.depth > depth:
             return
         bound = UPPER if score <= alpha else LOWER if score >= beta else EXACT
         # Every entry can suggest a move. Cache scores only for short reversible
         # histories and reuse them only with an exact history and clock match.
         cached_history = history if history.length <= MAX_CACHED_HISTORY else None
-        _CACHE[slot] = _CacheEntry(
+        self.cache[slot] = _CacheEntry(
             history.key, move, _mate_offset(score, ply), depth, bound,
             self.board.halfmove_clock, self.board.ply(), ply == 1, cached_history, self.generation,
         )
@@ -465,7 +495,7 @@ class _Search:
         if in_check:
             best_score = -INFINITY
         else:
-            best_score = _evaluate(board)
+            best_score = self.evaluate(board)
             if best_score >= beta:
                 return best_score
             alpha = max(alpha, best_score)
