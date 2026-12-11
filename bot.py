@@ -238,6 +238,7 @@ def _observe_quiet(estimates: list[float], move: chess.Move, cutoff: bool) -> No
 def _ordered(
     board: chess.Board, moves: list[chess.Move], preferred: chess.Move | None = None,
     killer: chess.Move | None = None, estimates: list[float] | None = None,
+    reply: chess.Move | None = None,
 ) -> list[chess.Move]:
     if len(moves) < 2:
         return moves
@@ -254,6 +255,8 @@ def _ordered(
             return score
         if move == killer:
             return 800
+        if move == reply:
+            return 700
         if board.is_castling(move):
             return 0
         piece = board.piece_type_at(move.from_square)
@@ -379,8 +382,8 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     budget = max(0.0, time_limit)
     # On short clocks, protect against worker scheduling and replay overhead.
     # Keep the original search allocation for the longer league rounds.
-    deadline = started + min(0.75 * budget, max(0.58 * budget, budget - 0.105))
-    rescue_deadline = started + min(0.85 * budget, max(0.64 * budget, budget - 0.090))
+    deadline = started + min(0.75 * budget, max(0.66 * budget, budget - 0.085))
+    rescue_deadline = started + min(0.85 * budget, max(0.72 * budget, budget - 0.070))
     if perf_counter() >= deadline:
         return fallback
     moves = [fallback, *legal_moves]
@@ -460,6 +463,7 @@ class _Search:
         self.repetitions: Counter[tuple] = Counter()
         self.killers: list[chess.Move | None] = [None] * MAX_PLY
         self.root_order = {}
+        self.replies: dict[chess.Move, chess.Move] = {}
         self.perpetuals: dict[chess.Move, bool] = {}
 
     def _check_time(self) -> None:
@@ -624,7 +628,8 @@ class _Search:
         if first is not None and first in moves:
             moves.remove(first)
         estimates = _CUTOFF_ESTIMATES[board.turn] if self.standard else None
-        yield from _ordered(board, moves, killer=self.killers[ply], estimates=estimates)
+        reply = self.replies.get(board.peek()) if self.standard and board.move_stack else None
+        yield from _ordered(board, moves, killer=self.killers[ply], estimates=estimates, reply=reply)
 
     def _negamax(
         self, depth: int, alpha: int, beta: int, ply: int, history: _History | None,
@@ -685,6 +690,8 @@ class _Search:
                     _observe_quiet(_CUTOFF_ESTIMATES[board.turn], move, cutoff)
                 if cutoff:
                     self.killers[ply] = move
+                    if self.standard and board.move_stack:
+                        self.replies[board.peek()] = move
             if cutoff:
                 break
 
@@ -741,19 +748,27 @@ class _Search:
             best_score = -INFINITY
         else:
             best_score = _evaluate(board)
-            if best_score >= beta or (remaining <= 0 and recapture_square is None):
+            if best_score >= beta or remaining < 0:
                 return best_score
-            alpha = max(alpha, best_score)
-            # At the horizon, allow one direct recapture before pricing the exchange.
-            targets = chess.BB_SQUARES[recapture_square] if remaining <= 0 else chess.BB_ALL
-            moves = list(board.generate_legal_captures(to_mask=targets))
             promotion_rank = chess.BB_RANK_7 if board.turn else chess.BB_RANK_2
             promotion_pawns = board.pieces_mask(chess.PAWN, board.turn) & promotion_rank
-            if promotion_pawns and remaining > 0:
-                moves.extend(
-                    move for move in board.generate_legal_moves(from_mask=promotion_pawns)
-                    if move.promotion and not board.is_capture(move)
-                )
+            if remaining == 0 and recapture_square is None and not promotion_pawns:
+                return best_score
+            alpha = max(alpha, best_score)
+            if remaining > 0:
+                moves = list(board.generate_legal_captures())
+                if promotion_pawns:
+                    moves.extend(move for move in board.generate_legal_moves(from_mask=promotion_pawns)
+                                 if move.promotion and not board.is_capture(move))
+            else:
+                # A promotion is as urgent as a recapture. Search each once,
+                # even when the ordinary capture continuation has ended.
+                targets = chess.BB_SQUARES[recapture_square] if recapture_square is not None else 0
+                moves = list(board.generate_legal_captures(to_mask=targets)) if targets else []
+                if promotion_pawns:
+                    moves.extend(move for move in board.generate_legal_moves(from_mask=promotion_pawns)
+                                 if move.promotion and not (targets & chess.BB_SQUARES[move.to_square]
+                                                            and board.is_capture(move)))
 
         for move in _ordered(board, moves):
             target = move.to_square if remaining == 1 and board.is_capture(move) else None
