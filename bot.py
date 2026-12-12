@@ -1,4 +1,4 @@
-"""Original search and evaluation for the ChessBot League referee."""
+"""Tactical search and phase-aware evaluation for the ChessBot League referee."""
 
 from __future__ import annotations
 
@@ -111,6 +111,64 @@ def _king_cover(king: int, friendly_pawns: int, white: bool) -> int:
 
 
 @lru_cache(maxsize=4096)
+def _pawn_attacks(pawns: int, white: bool) -> int:
+    front = chess.shift_up(pawns) if white else chess.shift_down(pawns)
+    return chess.shift_left(front) | chess.shift_right(front)
+
+
+@lru_cache(maxsize=8192)
+def _activity(own: int, pawns: int, knights: int, bishops: int, rooks: int,
+              enemy_pawns: int, enemy_king: int, occupied: int, white: bool) -> int:
+    """Pseudo-mobility outside enemy pawn control, plus pressure near the king.
+
+    This is only an evaluation feature. Pins and legal replies are handled
+    by search. Keep all blockers in the cache key, even non-moving pieces.
+    """
+    free = ~(own | _pawn_attacks(enemy_pawns, not white))
+    ring = chess.BB_KING_ATTACKS[chess.msb(enemy_king)] if enemy_king else 0
+    score = hits = attackers = 0
+    for sq in chess.scan_forward(knights | bishops | rooks):
+        bit = chess.BB_SQUARES[sq]
+        if bit & knights:
+            mask = chess.BB_KNIGHT_ATTACKS[sq]
+            score += 4 * ((mask & free).bit_count() - 4)
+        elif bit & bishops:
+            mask = chess.BB_DIAG_ATTACKS[sq][occupied & chess.BB_DIAG_MASKS[sq]]
+            score += 4 * ((mask & free).bit_count() - 5)
+        else:
+            mask = (chess.BB_RANK_ATTACKS[sq][occupied & chess.BB_RANK_MASKS[sq]]
+                    | chess.BB_FILE_ATTACKS[sq][occupied & chess.BB_FILE_MASKS[sq]])
+            score += 2 * ((mask & free).bit_count() - 5)
+            file = chess.BB_FILES[sq & 7]
+            if not file & pawns:
+                score += 10 if file & enemy_pawns else 20
+        if mask & ring:
+            attackers += 1
+            hits += (mask & ring).bit_count()
+    return score + min(60, hits * (2 + 3 * attackers))
+
+
+def _race(pawns: int, enemies: int, king: int, rival: int, occupied: int, white: bool) -> int:
+    """Value king support and an unobstructed next step for advanced passers."""
+    if not king or not rival:
+        return 0
+    score = 0
+    for sq in chess.scan_forward(pawns):
+        rank = sq >> 3
+        advance = rank if white else 7 - rank
+        if not 4 <= advance <= 6:
+            continue
+        file = sq & 7
+        ahead = chess.BB_ALL << (8 * (rank + 1)) if white else (1 << (8 * rank)) - 1
+        if ahead & ((enemies & ADJACENT_FILES[file]) | ((pawns | enemies) & chess.BB_FILES[file])):
+            continue
+        step = sq + (8 if white else -8)
+        distance = chess.square_distance(chess.msb(rival), step) - chess.square_distance(chess.msb(king), step)
+        score += (advance - 3) * (4 * distance + (10 if not occupied & chess.BB_SQUARES[step] else -8))
+    return score
+
+
+@lru_cache(maxsize=4096)
 def _placement_score(pawns: int, knights: int, bishops: int, rooks: int, queens: int,
                      kings: int, white: int, black: int) -> int:
     """Static score only. Legality and draw history are handled by the search."""
@@ -133,6 +191,17 @@ def _placement_score(pawns: int, knights: int, bishops: int, rooks: int, queens:
         middle += wm - bm
         end += we - be
     phase = min(phase, FULL_PHASE)
+    occupied = white | black
+    if phase:
+        activity = (_activity(white, wp, knights & white, bishops & white, rooks & white,
+                              bp, kings & black, occupied, True)
+                    - _activity(black, bp, knights & black, bishops & black, rooks & black,
+                                wp, kings & white, occupied, False))
+        middle += activity
+        end += activity // 2 if activity >= 0 else -((-activity) // 2)
+    if phase <= 10:
+        end += _race(wp, bp, kings & white, kings & black, occupied, True)
+        end -= _race(bp, wp, kings & black, kings & white, occupied, False)
     return middle * phase + end * (FULL_PHASE - phase)
 
 
@@ -182,7 +251,7 @@ def _mate_offset(score: int, offset: int) -> int:
 
 def _ordered(
     board: chess.Board, moves: list[chess.Move], preferred: chess.Move | None = None,
-    killer: chess.Move | None = None,
+    killer: chess.Move | None = None, history: list[int] | None = None,
 ) -> list[chess.Move]:
     if len(moves) < 2:
         return moves
@@ -199,16 +268,158 @@ def _ordered(
             return score
         if move == killer:
             return 800
+        bonus = history[move.from_square * 64 + move.to_square] if history else 0
         if board.is_castling(move):
-            return 70
+            return 70 + bonus
         piece = board.piece_type_at(move.from_square)
         if piece is None:  # A drop under variant rules.
             return 0
         mirror = 0 if board.turn else 56
         return (SQUARE_BONUSES[move.to_square ^ mirror][piece][0]
-                - SQUARE_BONUSES[move.from_square ^ mirror][piece][0])
+                - SQUARE_BONUSES[move.from_square ^ mirror][piece][0]) + bonus
 
     return sorted(moves, key=priority, reverse=True)
+
+
+def _checking_squares(board: chess.Board):
+    """Direct check destinations. A quiet slider cannot move through its king target."""
+    king = board.king(not board.turn)
+    if king is None:
+        return (0,) * 7
+    occ = board.occupied
+    diag = chess.BB_DIAG_ATTACKS[king][occ & chess.BB_DIAG_MASKS[king]]
+    straight = (chess.BB_RANK_ATTACKS[king][occ & chess.BB_RANK_MASKS[king]]
+                | chess.BB_FILE_ATTACKS[king][occ & chess.BB_FILE_MASKS[king]])
+    return (0, chess.BB_PAWN_ATTACKS[not board.turn][king], chess.BB_KNIGHT_ATTACKS[king],
+            diag, straight, diag | straight, 0)
+
+
+def _quiet_checks(board: chess.Board):
+    """An extra tactical layer at shallow leaves, without recursive quiet checks."""
+    squares = _checking_squares(board)
+    targets = (squares[1] | squares[2] | squares[5]) & ~board.occupied
+    for move in board.generate_legal_moves(to_mask=targets):
+        if move.promotion or board.is_en_passant(move):
+            continue
+        if chess.BB_SQUARES[move.to_square] & squares[board.piece_type_at(move.from_square)]:
+            yield move
+
+
+def _screen(board: chess.Board, moves: list[chess.Move], until: float):
+    """Find an immediate win or a backup verified against every legal reply."""
+    ordered = _ordered(board, moves)
+    for move in ordered:
+        if perf_counter() >= until:
+            return ordered[0], False
+        board.push(move)
+        try:
+            if board.is_checkmate():
+                return move, True
+        finally:
+            board.pop()
+    for move in ordered:
+        board.push(move)
+        try:
+            if (board.ply() >= GAME_PLY_LIMIT or board.is_fifty_moves()
+                    or board.is_repetition(3) or board.is_insufficient_material()):
+                return move, False
+            for reply in board.legal_moves:
+                if perf_counter() >= until:
+                    return move, False
+                board.push(reply)
+                try:
+                    if board.is_checkmate():
+                        break
+                finally:
+                    board.pop()
+            else:
+                return move, False
+        finally:
+            board.pop()
+    return ordered[0], False
+
+
+def _checking_mate(board: chess.Board, turns: int, stop: float, winners=None) -> bool:
+    """Prove a mate by consecutive direct checks. Unknown lines never prove mate.
+
+    On attack it suffices to find one winning check. On defence every legal
+    evasion must lose. Missing a discovered check only limits detection.
+    """
+    if perf_counter() >= stop:
+        raise _SearchStopped
+    if board.ply() >= GAME_PLY_LIMIT or board.is_fifty_moves() or board.is_repetition(3):
+        return False
+    squares = _checking_squares(board)
+    targets = squares[1] | squares[2] | squares[5]
+    for move in board.generate_legal_moves(to_mask=targets):
+        if perf_counter() >= stop:
+            raise _SearchStopped
+        piece = move.promotion or board.piece_type_at(move.from_square)
+        if not squares[piece] & chess.BB_SQUARES[move.to_square]:
+            continue
+        board.push(move)
+        try:
+            if not board.is_check():
+                continue
+            if board.is_checkmate():
+                if winners is not None:
+                    winners.append(move)
+                return True
+            if (turns == 1 or board.ply() >= GAME_PLY_LIMIT or board.is_fifty_moves()
+                    or board.is_repetition(3)):
+                continue
+            for reply in board.legal_moves:
+                board.push(reply)
+                try:
+                    if not _checking_mate(board, turns - 1, stop):
+                        break
+                finally:
+                    board.pop()
+            else:
+                if winners is not None:
+                    winners.append(move)
+                return True
+        finally:
+            board.pop()
+    return False
+
+
+def _mate_reply(board, stop):
+    """Check every legal reply, including discovered checks and castling."""
+    if board.ply() >= GAME_PLY_LIMIT or board.is_fifty_moves() or board.is_repetition(3):
+        return False
+    for reply in board.legal_moves:
+        if perf_counter() >= stop:
+            raise _SearchStopped
+        board.push(reply)
+        try:
+            if board.is_checkmate():
+                return True
+        finally:
+            board.pop()
+    return False
+
+
+def _verify(board, best, moves, stop, backup=None):
+    """Keep a screened alternative if a longer verification runs out of time."""
+    incumbent = best
+    try:
+        for move in _ordered(board, moves, best):
+            board.push(move)
+            try:
+                if board.is_checkmate():
+                    return move
+                if _mate_reply(board, stop):
+                    if move == best:
+                        incumbent = backup or best
+                    continue
+                if not _checking_mate(board, 3, stop):
+                    return move
+            finally:
+                board.pop()
+    except _SearchStopped:
+        pass
+    return incumbent
 
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
@@ -220,7 +431,7 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
         raise ValueError("The referee requested a move in a position with no legal moves.")
 
     # Reserve time for board reconstruction and IPC in the arena worker.
-    deadline = started + max(0.0, time_limit) * 0.86
+    deadline = started + max(0.0, time_limit) * 0.82
     if perf_counter() >= deadline:
         return fallback
     moves = [fallback, *legal_moves]
@@ -229,21 +440,40 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
 
     global _generation
     _generation += 1
-    search = _Search(board, deadline, _generation)
-    best = fallback
+    # Rooks and minors can force mate even after queens come off.
+    verify = type(board) is chess.Board
+    reserve = min(0.012, max(time_limit, 0) * 0.05) if verify else 0
+    search = _Search(board, deadline - reserve, _generation)
+    if search.standard:
+        fallback, won = _screen(board, moves, started + time_limit * 0.05)
+        if won:
+            return fallback
+        # A direct checking win must survive every legal defence. Try
+        # short wins first and abandon this probe cleanly on timeout.
+        winners = []
+        stop = min(started + time_limit * 0.075, perf_counter() + 0.005)
+        try:
+            if _checking_mate(board, 2, stop, winners):
+                return winners[0]
+        except _SearchStopped:
+            pass
+    best = preferred = fallback
     try:
         history = search.load_history()
         if history is not None:
             cached = _CACHE[hash(history.key) & (TABLE_SIZE - 1)]
             if cached is not None and cached.key == history.key and cached.move in moves:
-                best = cached.move
+                preferred = cached.move
         for depth in range(1, MAX_DEPTH + 1):
-            best, score = search.root(moves, depth, best, history)
+            best, score = search.root(moves, depth, preferred, history)
+            preferred = best
             if abs(score) >= MATE_THRESHOLD:
                 break
     except _SearchStopped:
-        if search.root_best is not None:
-            best = search.root_best
+        # Never replace a completed iteration with a partial root result.
+        pass
+    if verify and perf_counter() < deadline:
+        return _verify(board, best, moves, deadline, fallback)
     return best
 
 
@@ -255,8 +485,9 @@ class _Search:
         # An unknown variant may have extra state affecting game outcomes.
         self.standard = type(board) is chess.Board
         self.repetitions: Counter[tuple] = Counter()
+        self.first_pass = False
+        self.history = [0] * 4096
         self.killers: list[chess.Move | None] = [None] * MAX_PLY
-        self.root_best: chess.Move | None = None
 
     def _check_time(self) -> None:
         if perf_counter() >= self.deadline:
@@ -329,8 +560,8 @@ class _Search:
         self, moves: list[chess.Move], depth: int, preferred: chess.Move,
         history: _History | None,
     ) -> tuple[chess.Move, int]:
+        self.first_pass = depth == 1
         best_move, alpha = preferred, -INFINITY
-        self.root_best = preferred
         for move in _ordered(self.board, moves, preferred):
             child = self._push(move, history)
             try:
@@ -345,7 +576,6 @@ class _Search:
                 self._pop(child)
             if score > alpha:
                 best_move, alpha = move, score
-                self.root_best = move
                 if score == MATE - 1:
                     break
         return best_move, alpha
@@ -399,7 +629,7 @@ class _Search:
             return -MATE + ply if board.is_check() else 0
         start_alpha = alpha
         best_score, best_move = -INFINITY, moves[0]
-        ordered_moves = _ordered(board, moves, entry.move if entry else None, self.killers[ply])
+        ordered_moves = _ordered(board, moves, entry.move if entry else None, self.killers[ply], self.history)
         for index, move in enumerate(ordered_moves):
             child = self._push(move, history)
             try:
@@ -417,6 +647,8 @@ class _Search:
             if alpha >= beta:
                 if not move.promotion and not board.is_capture(move):
                     self.killers[ply] = move
+                    key = move.from_square * 64 + move.to_square
+                    self.history[key] = min(600, self.history[key] + 4 * depth * depth)
                 break
 
         if history is not None:
@@ -469,7 +701,16 @@ class _Search:
             if best_score >= beta:
                 return best_score
             alpha = max(alpha, best_score)
+            # The first iteration is a tactical triage pass. Limit long
+            # exchanges here only. Never stop in check or omit a promotion.
+            if (self.first_pass and ply >= 4
+                    and not (board.pawns & board.occupied_co[board.turn]
+                             & (chess.BB_RANK_7 if board.turn else chess.BB_RANK_2))):
+                return best_score
             moves = list(board.generate_legal_captures())
+            if ply == 1:
+                moves.extend(_quiet_checks(board))
+
             promotion_rank = chess.BB_RANK_7 if board.turn else chess.BB_RANK_2
             promotion_pawns = board.pieces_mask(chess.PAWN, board.turn) & promotion_rank
             if promotion_pawns:
@@ -489,3 +730,4 @@ class _Search:
             if alpha >= beta:
                 break
         return best_score
+
